@@ -1,22 +1,25 @@
 # Build stage
-FROM golang:1.25-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
 
-# Build arguments for version information
+# Build arguments for version information and target platform
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
 ARG VERSION=""
 ARG GIT_HASH=""
 ARG BRANCH=""
 
 WORKDIR /build
 
-# Copy source code and go mod files
-COPY . .
-
-# Download dependencies
+# Copy go.mod and go.sum first for better layer caching
+COPY go.mod go.sum ./
 RUN go mod download
+
+# Copy source code
+COPY . .
 
 # Build the binary with version information
 # -s -w strips debug symbols for a smaller binary
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -ldflags="-s -w -X main.Version=${VERSION} -X main.GitHash=${GIT_HASH} -X main.Branch=${BRANCH}" \
     -o rbldnsd .
 
@@ -33,9 +36,8 @@ VOLUME ["/data", "/config"]
 # Default port for DNS
 EXPOSE 53/udp
 
-# Default config path
+# Default config path (read directly by rbldnsd when -c is not provided)
 ENV CONFIG_PATH=/config/rbldnsd.yaml
 
-# Use the binary directly with config file
+# Use the binary directly
 ENTRYPOINT ["/usr/local/bin/rbldnsd"]
-CMD ["-c", "/config/rbldnsd.yaml"]

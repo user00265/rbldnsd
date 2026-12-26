@@ -1,0 +1,52 @@
+default_install_hook_types:
+  - pre-commit
+  - pre-push
+default_stages:
+  - pre-commit
+
+repos:
+  - repo: local
+    hooks:
+      - id: golangci-lint-fmt
+        name: golangci-lint fmt check (gci + gofumpt)
+        entry: golangci-lint fmt --diff
+        language: system
+        types: [go]
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: golangci-lint
+        name: golangci-lint (includes govet + staticcheck)
+        entry: golangci-lint run ./...
+        language: system
+        types: [go]
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: gitleaks
+        name: gitleaks secret scan
+        entry: gitleaks protect --staged --no-banner
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: go-build
+        name: go build
+        entry: go build ./...
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+
+      - id: govulncheck
+        name: govulncheck
+        entry: govulncheck ./...
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+
+      - id: gotestsum
+        name: gotestsum
+        entry: gotestsum --format testname -- -race ./...
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
