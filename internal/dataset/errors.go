@@ -3,8 +3,6 @@
 
 package dataset
 
-import "fmt"
+import "errors"
 
-var (
-	ErrUnknownDataType = fmt.Errorf("unknown dataset type")
-)
+var ErrUnknownDataType = errors.New("unknown dataset type")

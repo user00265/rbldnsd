@@ -11,34 +11,34 @@ import (
 	"strings"
 )
 
-// IP6TSetEntry represents an IPv6 address with per-entry value
-type IP6TSetEntry struct {
+// IP4TSetEntry represents an IPv4 address with per-entry value
+type IP4TSetEntry struct {
 	IP    net.IP
 	Value string
 	TTL   uint32
 }
 
-// IP6TSetDataset stores IPv6 addresses with individual values
-type IP6TSetDataset struct {
-	entries   []*IP6TSetEntry
+// IP4TSetDataset stores IPv4 addresses with individual values
+type IP4TSetDataset struct {
+	entries   []*IP4TSetEntry
 	defVal    string
 	defTTL    uint32
-	maxRange  int   // Maximum CIDR prefix length (for $MAXRANGE6)
+	maxRange  int   // Maximum CIDR prefix length (for $MAXRANGE4)
 	timestamp int64 // Zone file modification time (for $TIMESTAMP)
 }
 
-func (ds *IP6TSetDataset) Count() int {
+func (ds *IP4TSetDataset) Count() int {
 	return len(ds.entries)
 }
 
-func loadIP6TSet(files []string, defaultTTL uint32, silent bool) (Dataset, error) {
-	ds := &IP6TSetDataset{
-		entries: make([]*IP6TSetEntry, 0),
+func loadIP4TSet(files []string, defaultTTL uint32, silent bool) (Dataset, error) {
+	ds := &IP4TSetDataset{
+		entries: make([]*IP4TSetEntry, 0),
 		defTTL:  defaultTTL,
 	}
 
 	for _, file := range files {
-		if err := parseIP6TSetFile(file, ds, silent); err != nil {
+		if err := parseIP4TSetFile(file, ds, silent); err != nil {
 			return nil, err
 		}
 	}
@@ -46,15 +46,15 @@ func loadIP6TSet(files []string, defaultTTL uint32, silent bool) (Dataset, error
 	return ds, nil
 }
 
-func parseIP6TSetFile(filename string, ds *IP6TSetDataset, silent bool) error {
+func parseIP4TSetFile(filename string, ds *IP4TSetDataset, silent bool) error {
 	file, err := os.Open(filename)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	// Get file modification time for $TIMESTAMP
-	if fileInfo, err := os.Stat(filename); err == nil {
+	if fileInfo, statErr := os.Stat(filename); statErr == nil {
 		ds.timestamp = fileInfo.ModTime().Unix()
 	}
 
@@ -69,14 +69,16 @@ func parseIP6TSetFile(filename string, ds *IP6TSetDataset, silent bool) error {
 			continue
 		}
 
+		// Skip directives
+		if strings.HasPrefix(line, "$") {
+			continue
+		}
+
 		// Handle default value line (:A:TXT format)
 		if strings.HasPrefix(line, ":") {
-			aRecord, txtTemplate, ttl := parseATxt(line)
+			aRecord, txtTemplate := parseATxt(line)
 			if aRecord != "" {
 				ds.defVal = aRecord + "|" + txtTemplate
-			}
-			if ttl > 0 {
-				ds.defTTL = ttl
 			}
 			continue
 		}
@@ -94,7 +96,7 @@ func parseIP6TSetFile(filename string, ds *IP6TSetDataset, silent bool) error {
 			}
 			continue
 		}
-		ip = ip.To16()
+		ip = ip.To4()
 		if ip == nil {
 			continue
 		}
@@ -103,11 +105,8 @@ func parseIP6TSetFile(filename string, ds *IP6TSetDataset, silent bool) error {
 		value := ds.defVal
 		ttl := ds.defTTL
 		if len(parts) > 1 {
-			aRecord, txtTemplate, t := parseATxt(strings.Join(parts[1:], " "))
+			aRecord, txtTemplate := parseATxt(strings.Join(parts[1:], " "))
 			value = aRecord + "|" + txtTemplate
-			if t > 0 {
-				ttl = t
-			}
 		}
 
 		// If no value set, use 127.0.0.2
@@ -115,42 +114,43 @@ func parseIP6TSetFile(filename string, ds *IP6TSetDataset, silent bool) error {
 			value = "127.0.0.2|"
 		}
 
-		ds.entries = append(ds.entries, &IP6TSetEntry{
+		ds.entries = append(ds.entries, &IP4TSetEntry{
 			IP:    ip,
 			Value: value,
 			TTL:   ttl,
 		})
-		slog.Debug("ip6tset entry added", "ip", ip.String(), "value", value)
+		slog.Debug("ip4tset entry added", "ip", ip.String(), "value", value)
 	}
 
 	return scanner.Err()
 }
 
-// Query looks up an IPv6 address in the IP6TSet
-func (ds *IP6TSetDataset) Query(name string, qtype uint16) (*QueryResult, error) {
-	ip := parseReverseIPv6(name)
+// Query looks up an IP in the IP4TSet
+func (ds *IP4TSetDataset) Query(name string, qtype uint16) (*QueryResult, error) {
+	ip := parseReverseIP(name)
 	if ip == nil {
 		return nil, nil
 	}
 
 	// Linear search for exact match
 	for _, entry := range ds.entries {
-		if ipv6Equal(entry.IP, ip) {
-			// Split A|TXT format
-			parts := strings.SplitN(entry.Value, "|", 2)
-			aRecord := parts[0]
-			txtTemplate := ""
-			if len(parts) > 1 {
-				txtTemplate = parts[1]
-			}
-			// Substitute variables in TXT template
-			txtTemplate = substituteTXTWithMetadata(txtTemplate, ip.String(), ds.timestamp, ds.maxRange, true)
-			return &QueryResult{
-				TTL:         entry.TTL,
-				ARecord:     aRecord,
-				TXTTemplate: txtTemplate,
-			}, nil
+		if !entry.IP.Equal(ip) {
+			continue
 		}
+		// Split A|TXT format
+		parts := strings.SplitN(entry.Value, "|", 2)
+		aRecord := parts[0]
+		txtTemplate := ""
+		if len(parts) > 1 {
+			txtTemplate = parts[1]
+		}
+		// Substitute variables in TXT template
+		txtTemplate = substituteTXTWithMetadata(txtTemplate, ip.String(), ds.timestamp, ds.maxRange, false)
+		return &QueryResult{
+			TTL:         entry.TTL,
+			ARecord:     aRecord,
+			TXTTemplate: txtTemplate,
+		}, nil
 	}
 
 	return nil, nil

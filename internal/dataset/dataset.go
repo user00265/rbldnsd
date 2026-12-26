@@ -11,15 +11,27 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 )
 
+// MXRecord represents a parsed MX record value.
+type MXRecord struct {
+	Preference uint16
+	Exchange   string
+}
+
 // QueryResult represents the result of a dataset query.
-// Matches Spamhaus rbldnsd behavior: stores both A and TXT records.
+// Matches Spamhaus rbldnsd behavior: stores both A and TXT records,
+// plus typed slices for generic datasets returning multiple or non-A/TXT records.
 type QueryResult struct {
 	TTL         uint32
-	ARecord     string // A record value (e.g., "127.0.0.2")
-	TXTTemplate string // TXT template with $ for substitution
+	ARecord     string     // Primary A record value (e.g., "127.0.0.2")
+	TXTTemplate string     // Primary TXT template/value
+	ARecords    []string   // All A records (generic dataset)
+	AAAARecords []string   // All AAAA records (generic dataset)
+	TXTRecords  []string   // All TXT records (generic dataset)
+	MXRecords   []MXRecord // All MX records (generic dataset)
 }
 
 // Dataset is the interface that all dataset types must implement.
@@ -30,10 +42,11 @@ type Dataset interface {
 
 // GenericEntry represents an A, TXT, MX, or AAAA record.
 type GenericEntry struct {
-	Name  string
-	Type  uint16
-	TTL   uint32
-	Value string // Store as string, not bytes
+	Name       string
+	Type       uint16
+	TTL        uint32
+	Value      string // Record value (exchange for MX)
+	Preference uint16 // Preference for MX records
 }
 
 // GenericDataset stores generic DNS records
@@ -156,7 +169,7 @@ func Load(dataType string, files []string, defaultTTL uint32, silent bool) (Data
 
 func loadIP6Trie(files []string, defaultTTL uint32, silent bool) (Dataset, error) {
 	ds := &IP6TrieDataset{
-		root:   &IP6TrieNode{Children: make(map[string]*IP6TrieNode)},
+		root:   &IP6TrieNode{},
 		defTTL: defaultTTL,
 	}
 
@@ -175,7 +188,7 @@ func loadGeneric(files []string, defaultTTL uint32) (Dataset, error) {
 	}
 
 	for _, file := range files {
-		if err := parseGenericFile(file, ds); err != nil {
+		if err := parseGenericFile(file, ds, defaultTTL); err != nil {
 			return nil, err
 		}
 	}
@@ -257,7 +270,7 @@ func detectDatasetType(filename string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
@@ -290,7 +303,7 @@ func detectDatasetType(filename string) (string, error) {
 		if ip := net.ParseIP(firstField); ip != nil {
 			return "ip4trie", nil
 		}
-		if _, _, err := net.ParseCIDR(firstField); err == nil {
+		if _, _, cidrErr := net.ParseCIDR(firstField); cidrErr == nil {
 			return "ip4trie", nil
 		}
 
@@ -324,30 +337,48 @@ func (ds *GenericDataset) Query(name string, qtype uint16) (*QueryResult, error)
 		return nil, nil
 	}
 
-	// Generic dataset returns actual record values, not A|TXT format
-	// For A records, return IP; for TXT, return text
-	var aRecord string
-	var txtTemplate string
-	var ttl uint32
+	res := &QueryResult{}
+	matched := false
 
 	for _, entry := range entries {
-		if entry.Type == qtype || qtype == 255 { // 255 = ANY
-			if entry.Type == 1 { // A record
-				aRecord = entry.Value
-			} else if entry.Type == 16 { // TXT record
-				txtTemplate = entry.Value
+		if entry.Type != qtype && qtype != 255 { // 255 = ANY
+			continue
+		}
+		switch entry.Type {
+		case 1: // A record
+			res.ARecords = append(res.ARecords, entry.Value)
+			if res.ARecord == "" {
+				res.ARecord = entry.Value
 			}
-			if ttl == 0 || entry.TTL < ttl {
-				ttl = entry.TTL
+			matched = true
+		case 15: // MX record
+			res.MXRecords = append(res.MXRecords, MXRecord{
+				Preference: entry.Preference,
+				Exchange:   entry.Value,
+			})
+			matched = true
+		case 16: // TXT record
+			res.TXTRecords = append(res.TXTRecords, entry.Value)
+			if res.TXTTemplate == "" {
+				res.TXTTemplate = entry.Value
 			}
+			matched = true
+		case 28: // AAAA record
+			res.AAAARecords = append(res.AAAARecords, entry.Value)
+			matched = true
+		default:
+			continue
+		}
+		if res.TTL == 0 || entry.TTL < res.TTL {
+			res.TTL = entry.TTL
 		}
 	}
 
-	if aRecord == "" && txtTemplate == "" {
+	if !matched {
 		return nil, nil
 	}
 
-	return &QueryResult{TTL: ttl, ARecord: aRecord, TXTTemplate: txtTemplate}, nil
+	return res, nil
 }
 
 // IP4SetDataset.Query looks up an IP in the IP4 set
@@ -357,41 +388,48 @@ func (ds *IP4SetDataset) Query(name string, qtype uint16) (*QueryResult, error) 
 		return nil, nil
 	}
 
+	var best *IP4SetEntry
+	bestOnes := -1
+
 	for _, entry := range ds.entries {
 		ipnet := &net.IPNet{IP: entry.IP, Mask: entry.Mask}
-		if ipnet.Contains(ip) {
-			if entry.Excluded {
-				continue
-			}
-			value := entry.Value
-			if value == "" {
-				value = ds.def
-			}
-			if value == "" {
-				value = "127.0.0.2|"
-			}
-			// Split A|TXT format
-			parts := strings.SplitN(value, "|", 2)
-			aRecord := parts[0]
-			txtTemplate := ""
-			if len(parts) > 1 {
-				txtTemplate = parts[1]
-			}
-			return &QueryResult{TTL: entry.TTL, ARecord: aRecord, TXTTemplate: txtTemplate}, nil
+		if !ipnet.Contains(ip) {
+			continue
+		}
+		ones, _ := entry.Mask.Size()
+		if ones > bestOnes || (ones == bestOnes && entry.Excluded) {
+			best = entry
+			bestOnes = ones
 		}
 	}
 
-	if ds.def != "" {
-		parts := strings.SplitN(ds.def, "|", 2)
-		aRecord := parts[0]
-		txtTemplate := ""
-		if len(parts) > 1 {
-			txtTemplate = parts[1]
-		}
-		return &QueryResult{TTL: ds.defTTL, ARecord: aRecord, TXTTemplate: txtTemplate}, nil
+	if best == nil || best.Excluded {
+		return nil, nil
 	}
 
-	return nil, nil
+	value := best.Value
+	if value == "" {
+		value = ds.def
+	}
+	if value == "" {
+		value = "127.0.0.2|"
+	}
+
+	// Split A|TXT format
+	parts := strings.SplitN(value, "|", 2)
+	aRecord := parts[0]
+	txtTemplate := ""
+	if len(parts) > 1 {
+		txtTemplate = parts[1]
+	}
+	txtTemplate = substituteTXTWithMetadata(txtTemplate, ip.String(), ds.timestamp, ds.maxRange, false)
+
+	ttl := best.TTL
+	if ttl == 0 {
+		ttl = ds.defTTL
+	}
+
+	return &QueryResult{TTL: ttl, ARecord: aRecord, TXTTemplate: txtTemplate}, nil
 }
 
 // IP4TrieDataset.Query looks up an IP in the trie
@@ -448,8 +486,7 @@ func (ds *IP4TrieDataset) findNode(ip net.IP) *IP4TrieNode {
 				break
 			}
 
-			// Check if current node has a value
-			if node.Value != "" {
+			if node.IsEntry {
 				best = node
 			}
 
@@ -457,9 +494,12 @@ func (ds *IP4TrieDataset) findNode(ip net.IP) *IP4TrieNode {
 			idx := (octet >> uint(bit)) & 1
 			node = node.Children[idx]
 		}
+		if node == nil {
+			break
+		}
 	}
 
-	if node != nil && node.Value != "" {
+	if node != nil && node.IsEntry {
 		best = node
 	}
 
@@ -472,18 +512,19 @@ func parseReverseIP(name string) net.IP {
 	name = strings.TrimSuffix(name, ".")
 
 	parts := strings.Split(name, ".")
-	if len(parts) < 4 {
+	if len(parts) != 4 {
 		return nil
 	}
 
-	// Reverse the first 4 parts
+	// Reverse the 4 decimal labels
 	ip := net.IP{0, 0, 0, 0}
 	for i := 0; i < 4; i++ {
-		var val int
-		if _, err := fmt.Sscanf(parts[i], "%d", &val); err != nil {
+		p := parts[i]
+		if p == "" || p[0] < '0' || p[0] > '9' {
 			return nil
 		}
-		if val < 0 || val > 255 {
+		val, err := strconv.Atoi(p)
+		if err != nil || val < 0 || val > 255 {
 			return nil
 		}
 		ip[3-i] = byte(val)
@@ -493,7 +534,7 @@ func parseReverseIP(name string) net.IP {
 }
 
 // parseReverseIPv6 converts a reverse DNS IPv6 name to an IP address
-// Format: x.x.x.x....x.x.ip6.arpa (32 nibbles reversed)
+// Format: x.x.x.x....x.x[.ip6.arpa] (32 single hex nibbles reversed)
 func parseReverseIPv6(name string) net.IP {
 	// Remove trailing dot
 	name = strings.TrimSuffix(name, ".")
@@ -506,22 +547,30 @@ func parseReverseIPv6(name string) net.IP {
 		return nil
 	}
 
-	// Each part is a hex nibble, reversed
+	// Each part must be a single hex nibble, reversed
 	ip := make(net.IP, 16)
 	for i := 0; i < 32; i++ {
-		var val int
-		if _, err := fmt.Sscanf(parts[i], "%x", &val); err != nil {
+		if len(parts[i]) != 1 {
 			return nil
 		}
-		if val < 0 || val > 15 {
+		ch := parts[i][0]
+		var val byte
+		switch {
+		case ch >= '0' && ch <= '9':
+			val = ch - '0'
+		case ch >= 'a' && ch <= 'f':
+			val = ch - 'a' + 10
+		case ch >= 'A' && ch <= 'F':
+			val = ch - 'A' + 10
+		default:
 			return nil
 		}
 		// Reverse order: parts[0] is the last nibble
 		byteIdx := 15 - (i / 2)
 		if i%2 == 0 {
-			ip[byteIdx] |= byte(val)
+			ip[byteIdx] |= val
 		} else {
-			ip[byteIdx] |= byte(val << 4)
+			ip[byteIdx] |= val << 4
 		}
 	}
 

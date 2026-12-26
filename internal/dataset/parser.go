@@ -5,7 +5,6 @@ package dataset
 
 import (
 	"bufio"
-	"fmt"
 	"log/slog"
 	"net"
 	"os"
@@ -14,16 +13,15 @@ import (
 )
 
 // parseGenericFile parses a generic (BIND-like) zone file
-func parseGenericFile(filename string, ds *GenericDataset) error {
+func parseGenericFile(filename string, ds *GenericDataset, defaultTTL uint32) error {
 	file, err := os.Open(filename)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	scanner := bufio.NewScanner(file)
 	lineNum := 0
-	defaultTTL := uint32(3600)
 
 	for scanner.Scan() {
 		lineNum++
@@ -37,7 +35,7 @@ func parseGenericFile(filename string, ds *GenericDataset) error {
 		if strings.HasPrefix(line, "$") {
 			parts := strings.Fields(line)
 			if len(parts) > 0 && parts[0] == "$TTL" && len(parts) > 1 {
-				if ttl, err := parseTTL(parts[1]); err == nil {
+				if ttl, ttlErr := parseTTL(parts[1]); ttlErr == nil {
 					defaultTTL = ttl
 				}
 			}
@@ -59,7 +57,7 @@ func parseGenericFile(filename string, ds *GenericDataset) error {
 		ttl := defaultTTL
 
 		// Try to parse TTL
-		if ttlVal, err := parseTTL(fields[idx]); err == nil {
+		if ttlVal, ttlErr := parseTTL(fields[idx]); ttlErr == nil {
 			ttl = ttlVal
 			idx++
 		}
@@ -82,16 +80,21 @@ func parseGenericFile(filename string, ds *GenericDataset) error {
 
 		var qtype uint16
 		var value string
+		var preference uint16
 
 		switch recordType {
 		case "A":
 			qtype = 1
 			value = fields[idx]
 
+		case "AAAA":
+			qtype = 28
+			value = fields[idx]
+
 		case "TXT":
 			qtype = 16
 			text := strings.Join(fields[idx:], " ")
-			if strings.HasPrefix(text, "\"") && strings.HasSuffix(text, "\"") {
+			if len(text) >= 2 && strings.HasPrefix(text, "\"") && strings.HasSuffix(text, "\"") {
 				text = text[1 : len(text)-1]
 			}
 			if len(text) > 255 {
@@ -105,9 +108,13 @@ func parseGenericFile(filename string, ds *GenericDataset) error {
 				slog.Warn("MX record requires preference and exchange", "line", lineNum)
 				continue
 			}
-			pref := fields[idx]
-			exchange := fields[idx+1]
-			value = pref + " " + exchange
+			prefVal, prefErr := strconv.ParseUint(fields[idx], 10, 16)
+			if prefErr != nil {
+				slog.Warn("invalid MX preference", "line", lineNum, "value", fields[idx])
+				continue
+			}
+			preference = uint16(prefVal)
+			value = fields[idx+1]
 
 		default:
 			continue
@@ -115,15 +122,16 @@ func parseGenericFile(filename string, ds *GenericDataset) error {
 
 		// Normalize name (remove trailing dot if present, add it back)
 		if !strings.HasSuffix(name, ".") {
-			name = name + "."
+			name += "."
 		}
 
 		key := strings.ToLower(name)
 		ds.entries[key] = append(ds.entries[key], &GenericEntry{
-			Name:  name,
-			Type:  qtype,
-			TTL:   ttl,
-			Value: value,
+			Name:       name,
+			Type:       qtype,
+			TTL:        ttl,
+			Value:      value,
+			Preference: preference,
 		})
 		slog.Debug("generic entry added", "name", name, "type", recordType, "value", value)
 	}
@@ -131,20 +139,15 @@ func parseGenericFile(filename string, ds *GenericDataset) error {
 	return scanner.Err()
 }
 
-// parseIP4SetFile parses an ip4set zone file
-func parseIP4SetFile(filename string, ds *IP4SetDataset) error {
-	return parseIP4SetFileWithSilent(filename, ds, false)
-}
-
 func parseIP4SetFileWithSilent(filename string, ds *IP4SetDataset, silent bool) error {
 	file, err := os.Open(filename)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	// Get file modification time for $TIMESTAMP
-	if fileInfo, err := os.Stat(filename); err == nil {
+	if fileInfo, statErr := os.Stat(filename); statErr == nil {
 		ds.timestamp = fileInfo.ModTime().Unix()
 	}
 
@@ -173,7 +176,7 @@ func parseIP4SetFileWithSilent(filename string, ds *IP4SetDataset, silent bool) 
 
 		// Handle default value line (:A:TXT format)
 		if strings.HasPrefix(line, ":") {
-			aRecord, txtTemplate, _ := parseATxt(line)
+			aRecord, txtTemplate := parseATxt(line)
 			if aRecord != "" {
 				ds.def = aRecord + "|" + txtTemplate
 			}
@@ -186,9 +189,10 @@ func parseIP4SetFileWithSilent(filename string, ds *IP4SetDataset, silent bool) 
 		}
 
 		ipStr := fields[0]
-		value := ""
+		value := ds.def
 		if len(fields) > 1 {
-			value = fields[1]
+			aRecord, txtTemplate := parseATxt(strings.Join(fields[1:], " "))
+			value = aRecord + "|" + txtTemplate
 		}
 
 		// If no value set, use 127.0.0.2
@@ -196,10 +200,9 @@ func parseIP4SetFileWithSilent(filename string, ds *IP4SetDataset, silent bool) 
 			value = "127.0.0.2|"
 		}
 
-		// Parse IP/CIDR
-		_, ipnet, err := net.ParseCIDR(ipStr)
-		if err != nil {
-			// Try single IP
+		// Parse IP/CIDR and reject IPv6 addresses
+		_, ipnet, cidrErr := net.ParseCIDR(ipStr)
+		if cidrErr != nil {
 			ip := net.ParseIP(ipStr)
 			if ip == nil {
 				if !silent {
@@ -207,7 +210,12 @@ func parseIP4SetFileWithSilent(filename string, ds *IP4SetDataset, silent bool) 
 				}
 				continue
 			}
-			ipnet = &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)}
+			if ip.To4() == nil {
+				continue
+			}
+			ipnet = &net.IPNet{IP: ip.To4(), Mask: net.CIDRMask(32, 32)}
+		} else if ipnet.IP.To4() == nil {
+			continue
 		}
 
 		// Track maximum CIDR prefix length for $MAXRANGE4
@@ -231,20 +239,15 @@ func parseIP4SetFileWithSilent(filename string, ds *IP4SetDataset, silent bool) 
 	return scanner.Err()
 }
 
-// parseIP4TrieFile parses an ip4trie zone file
-func parseIP4TrieFile(filename string, ds *IP4TrieDataset) error {
-	return parseIP4TrieFileWithSilent(filename, ds, false)
-}
-
 func parseIP4TrieFileWithSilent(filename string, ds *IP4TrieDataset, silent bool) error {
 	file, err := os.Open(filename)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	// Get file modification time for $TIMESTAMP
-	if fileInfo, err := os.Stat(filename); err == nil {
+	if fileInfo, statErr := os.Stat(filename); statErr == nil {
 		ds.timestamp = fileInfo.ModTime().Unix()
 	}
 
@@ -273,7 +276,7 @@ func parseIP4TrieFileWithSilent(filename string, ds *IP4TrieDataset, silent bool
 
 		// Handle default value line (:A:TXT format)
 		if strings.HasPrefix(line, ":") {
-			aRecord, txtTemplate, _ := parseATxt(line)
+			aRecord, txtTemplate := parseATxt(line)
 			if aRecord != "" {
 				ds.defVal = aRecord + "|" + txtTemplate
 			}
@@ -289,7 +292,7 @@ func parseIP4TrieFileWithSilent(filename string, ds *IP4TrieDataset, silent bool
 		value := ds.defVal
 		if len(fields) > 1 {
 			// Parse A:TXT format for this entry
-			aRecord, txtTemplate, _ := parseATxt(strings.Join(fields[1:], " "))
+			aRecord, txtTemplate := parseATxt(strings.Join(fields[1:], " "))
 			value = aRecord + "|" + txtTemplate
 		}
 
@@ -298,21 +301,22 @@ func parseIP4TrieFileWithSilent(filename string, ds *IP4TrieDataset, silent bool
 			value = "127.0.0.2|"
 		}
 
-		// Parse IP/CIDR
-		var ipnet *net.IPNet
-		var ip net.IP
-
-		_, ipnet, err := net.ParseCIDR(ipStr)
-		if err != nil {
-			// Try single IP
-			ip = net.ParseIP(ipStr)
+		// Parse IP/CIDR and reject IPv6 addresses
+		_, ipnet, cidrErr := net.ParseCIDR(ipStr)
+		if cidrErr != nil {
+			ip := net.ParseIP(ipStr)
 			if ip == nil {
 				if !silent {
 					slog.Warn("invalid IP", "line", lineNum, "value", ipStr)
 				}
 				continue
 			}
-			ipnet = &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)}
+			if ip.To4() == nil {
+				continue
+			}
+			ipnet = &net.IPNet{IP: ip.To4(), Mask: net.CIDRMask(32, 32)}
+		} else if ipnet.IP.To4() == nil {
+			continue
 		}
 
 		// Track maximum CIDR prefix length for $MAXRANGE4
@@ -360,7 +364,7 @@ func parseTTL(s string) (uint32, error) {
 	multiplier := uint32(1)
 
 	// Check for suffix
-	if len(s) > 0 {
+	if s != "" {
 		switch s[len(s)-1] {
 		case 's':
 			multiplier = 1
@@ -389,17 +393,18 @@ func parseTTL(s string) (uint32, error) {
 }
 
 // parseATxt parses A and TXT records in Spamhaus format: ":A:TXT"
-// Returns: aRecord, txtTemplate, ttl
+// Returns: aRecord, txtTemplate
 // Examples:
 //
-//	":127.0.0.2:Listed"          -> "127.0.0.2", "Listed", 0
-//	":2:Spam source"             -> "127.0.0.2", "Spam source", 0
-//	":127.0.0.5:"                -> "127.0.0.5", "", 0
-//	"Listed: see http://x.com/$" -> "127.0.0.2", "Listed: see http://x.com/$", 0
-func parseATxt(s string) (string, string, uint32) {
+//	":127.0.0.2:Listed"          -> "127.0.0.2", "Listed"
+//	":2:Spam source"             -> "127.0.0.2", "Spam source"
+//	":127.0.0.5:"                -> "127.0.0.5", ""
+//	"127.0.0.3"                  -> "127.0.0.3", ""
+//	"Listed: see http://x.com/$" -> "127.0.0.2", "Listed: see http://x.com/$"
+func parseATxt(s string) (string, string) {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return "127.0.0.2", "", 0
+		return "127.0.0.2", ""
 	}
 
 	// Check if starts with colon (A record specified)
@@ -423,38 +428,16 @@ func parseATxt(s string) (string, string, uint32) {
 			aRecord = "127.0.0.2"
 		}
 
-		return aRecord, txtTemplate, 0
+		return aRecord, txtTemplate
+	}
+
+	// Recognize bare IPv4 return value without leading colon (e.g., "127.0.0.3")
+	if ip := net.ParseIP(s); ip != nil && ip.To4() != nil {
+		return s, ""
 	}
 
 	// No colon prefix - this is just TXT template, use default A
-	return "127.0.0.2", s, 0
-}
-
-// parseValue parses a value string which may contain value and/or TTL
-// Format: "value" or "value:ttl" or ":ttl"
-func parseValue(s string) (string, uint32) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "", 0
-	}
-
-	// Check for TTL suffix (e.g., "value:3600" or ":3600")
-	parts := strings.SplitN(s, ":", 2)
-	value := parts[0]
-	var ttl uint32
-
-	if len(parts) > 1 && parts[1] != "" {
-		if t, err := parseTTL(parts[1]); err == nil {
-			ttl = t
-		}
-	}
-
-	// Default value if empty
-	if value == "" {
-		value = "127.0.0.2"
-	}
-
-	return value, ttl
+	return "127.0.0.2", s
 }
 
 // substituteTXT performs $ substitution in TXT template
@@ -480,15 +463,15 @@ func substituteTXTWithMetadata(template, subst string, timestamp int64, maxRange
 	// Replace specific variables FIRST before generic $
 	// Replace $TIMESTAMP with Unix timestamp
 	if timestamp > 0 {
-		result = strings.ReplaceAll(result, "$TIMESTAMP", fmt.Sprintf("%d", timestamp))
+		result = strings.ReplaceAll(result, "$TIMESTAMP", strconv.FormatInt(timestamp, 10))
 	}
 
 	// Replace $MAXRANGE4 or $MAXRANGE6 with maximum CIDR prefix
 	if maxRange > 0 {
 		if isIPv6 {
-			result = strings.ReplaceAll(result, "$MAXRANGE6", fmt.Sprintf("%d", maxRange))
+			result = strings.ReplaceAll(result, "$MAXRANGE6", strconv.Itoa(maxRange))
 		} else {
-			result = strings.ReplaceAll(result, "$MAXRANGE4", fmt.Sprintf("%d", maxRange))
+			result = strings.ReplaceAll(result, "$MAXRANGE4", strconv.Itoa(maxRange))
 		}
 	}
 

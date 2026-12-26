@@ -11,15 +11,16 @@ import (
 	"strings"
 )
 
-// IP6TrieNode is a node in the IPv6 trie (simplified for /64 blocks)
+// IP6TrieNode is a node in the 128-bit binary IPv6 trie
 type IP6TrieNode struct {
 	Value    string
 	TTL      uint32
-	Children map[string]*IP6TrieNode
+	Children [2]*IP6TrieNode
 	Excluded bool
+	IsEntry  bool
 }
 
-// IP6TrieDataset uses a trie for efficient IPv6 matching
+// IP6TrieDataset uses a 128-bit binary trie for IPv6 matching
 type IP6TrieDataset struct {
 	root      *IP6TrieNode
 	defVal    string
@@ -37,13 +38,10 @@ func (ds *IP6TrieDataset) countNodes(node *IP6TrieNode) int {
 		return 0
 	}
 	count := 0
-	if node.Value != "" || node.Excluded {
+	if node.IsEntry {
 		count = 1
 	}
-	for _, child := range node.Children {
-		count += ds.countNodes(child)
-	}
-	return count
+	return count + ds.countNodes(node.Children[0]) + ds.countNodes(node.Children[1])
 }
 
 // Query looks up an IPv6 address in the trie
@@ -54,11 +52,14 @@ func (ds *IP6TrieDataset) Query(name string, qtype uint16) (*QueryResult, error)
 	}
 
 	node := ds.findNode(ip)
-	if node == nil || node.Excluded {
+	if node == nil || !node.IsEntry || node.Excluded {
 		return nil, nil
 	}
 
 	value := node.Value
+	if value == "" {
+		value = ds.defVal
+	}
 	if value == "" {
 		value = "127.0.0.2|"
 	}
@@ -81,8 +82,11 @@ func (ds *IP6TrieDataset) Query(name string, qtype uint16) (*QueryResult, error)
 	return &QueryResult{TTL: ttl, ARecord: aRecord, TXTTemplate: txtTemplate}, nil
 }
 
-// findNode traverses the trie for an IPv6 address
+// findNode traverses the 128-bit binary trie for an IPv6 address
 func (ds *IP6TrieDataset) findNode(ip net.IP) *IP6TrieNode {
+	if ip.To4() != nil {
+		return nil
+	}
 	ip6 := ip.To16()
 	if ip6 == nil {
 		return nil
@@ -91,83 +95,27 @@ func (ds *IP6TrieDataset) findNode(ip net.IP) *IP6TrieNode {
 	node := ds.root
 	var best *IP6TrieNode
 
-	// For IPv6, we use hex nibbles (4 bits at a time)
-	for _, byte_ := range ip6 {
-		for shift := 4; shift >= 0; shift -= 4 {
+	for _, octet := range ip6 {
+		for bit := 7; bit >= 0; bit-- {
 			if node == nil {
 				break
 			}
-
-			if node.Value != "" {
+			if node.IsEntry {
 				best = node
 			}
-
-			// Extract 4-bit nibble
-			nibble := (byte_ >> uint(shift)) & 0x0F
-			key := []byte{byte((nibble >> 3) & 1)}
-			for i := 2; i >= 0; i-- {
-				key[0] = key[0]<<1 | byte((nibble>>uint(i))&1)
-			}
-
-			if next, exists := node.Children[string(key)]; exists {
-				node = next
-			} else {
-				node = nil
-			}
+			idx := (octet >> uint(bit)) & 1
+			node = node.Children[idx]
+		}
+		if node == nil {
+			break
 		}
 	}
 
-	if node != nil && node.Value != "" {
+	if node != nil && node.IsEntry {
 		best = node
 	}
 
 	return best
-}
-
-// parseReverseIP6 converts a reverse IPv6 DNS name to an IPv6 address
-func parseReverseIP6(name string) net.IP {
-	// Remove trailing dot
-	name = strings.TrimSuffix(name, ".")
-
-	parts := strings.Split(name, ".")
-	// IPv6 reverse DNS format: individual hex digits separated by dots
-	// 2001:db8::1 -> 1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2
-	// We expect at least 32 parts for a full IPv6 address
-	if len(parts) < 32 {
-		return nil
-	}
-
-	// Reconstruct the IPv6 address from reversed hex digits
-	ip := make(net.IP, 16)
-	for i := 0; i < 16; i++ {
-		// Each byte is represented by 2 hex digits (reversed order)
-		high := parts[31-i*2]
-		low := parts[31-i*2-1]
-
-		// Parse hex digits
-		var val byte
-		for _, ch := range []byte(high) {
-			if ch >= '0' && ch <= '9' {
-				val = (val << 4) | (ch - '0')
-			} else if ch >= 'a' && ch <= 'f' {
-				val = (val << 4) | (ch - 'a' + 10)
-			} else {
-				return nil
-			}
-		}
-		for _, ch := range []byte(low) {
-			if ch >= '0' && ch <= '9' {
-				val = (val << 4) | (ch - '0')
-			} else if ch >= 'a' && ch <= 'f' {
-				val = (val << 4) | (ch - 'a' + 10)
-			} else {
-				return nil
-			}
-		}
-		ip[i] = val
-	}
-
-	return ip
 }
 
 // parseIP6TrieFile parses an ip6trie zone file
@@ -176,10 +124,10 @@ func parseIP6TrieFile(filename string, ds *IP6TrieDataset, silent bool) error {
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	// Get file modification time for $TIMESTAMP
-	if fileInfo, err := os.Stat(filename); err == nil {
+	if fileInfo, statErr := os.Stat(filename); statErr == nil {
 		ds.timestamp = fileInfo.ModTime().Unix()
 	}
 
@@ -206,11 +154,11 @@ func parseIP6TrieFile(filename string, ds *IP6TrieDataset, silent bool) error {
 			line = line[1:]
 		}
 
-		// Handle default value
+		// Handle default value (:A:TXT format)
 		if strings.HasPrefix(line, ":") {
-			parts := strings.SplitN(line[1:], ":", 2)
-			if len(parts) > 0 {
-				ds.defVal = parts[0]
+			aRecord, txtTemplate := parseATxt(line)
+			if aRecord != "" {
+				ds.defVal = aRecord + "|" + txtTemplate
 			}
 			continue
 		}
@@ -224,7 +172,7 @@ func parseIP6TrieFile(filename string, ds *IP6TrieDataset, silent bool) error {
 		value := ds.defVal
 		if len(fields) > 1 {
 			// Parse A:TXT format for this entry
-			aRecord, txtTemplate, _ := parseATxt(strings.Join(fields[1:], " "))
+			aRecord, txtTemplate := parseATxt(strings.Join(fields[1:], " "))
 			value = aRecord + "|" + txtTemplate
 		}
 
@@ -233,12 +181,9 @@ func parseIP6TrieFile(filename string, ds *IP6TrieDataset, silent bool) error {
 			value = "127.0.0.2|"
 		}
 
-		// Parse IP/CIDR
-		var ipnet *net.IPNet
-
-		_, ipnet, err := net.ParseCIDR(ipStr)
-		if err != nil {
-			// Try single IP
+		// Parse IPv6/CIDR and reject IPv4 addresses
+		_, ipnet, cidrErr := net.ParseCIDR(ipStr)
+		if cidrErr != nil {
 			ip := net.ParseIP(ipStr)
 			if ip == nil {
 				if !silent {
@@ -246,7 +191,12 @@ func parseIP6TrieFile(filename string, ds *IP6TrieDataset, silent bool) error {
 				}
 				continue
 			}
-			ipnet = &net.IPNet{IP: ip, Mask: net.CIDRMask(128, 128)}
+			if ip.To4() != nil {
+				continue
+			}
+			ipnet = &net.IPNet{IP: ip.To16(), Mask: net.CIDRMask(128, 128)}
+		} else if ipnet.IP.To4() != nil {
+			continue
 		}
 
 		// Track maximum CIDR prefix length for $MAXRANGE6
@@ -263,8 +213,11 @@ func parseIP6TrieFile(filename string, ds *IP6TrieDataset, silent bool) error {
 	return scanner.Err()
 }
 
-// insertTrie inserts a CIDR block into the IPv6 trie
+// insertTrie inserts an IPv6 CIDR block into the 128-bit binary trie
 func (ds *IP6TrieDataset) insertTrie(ip net.IP, mask net.IPMask, value string, excluded bool, ttl uint32) {
+	if ip.To4() != nil {
+		return
+	}
 	ip6 := ip.To16()
 	if ip6 == nil {
 		return
@@ -273,42 +226,19 @@ func (ds *IP6TrieDataset) insertTrie(ip net.IP, mask net.IPMask, value string, e
 	node := ds.root
 	ones, _ := mask.Size()
 
-	// For IPv6, work with 4-bit nibbles
-	for i := 0; i < ones; i += 4 {
+	for i := 0; i < ones; i++ {
 		octetIdx := i / 8
-		nibbleIdx := (i % 8) / 4
+		bitIdx := 7 - (i % 8)
+		bit := (ip6[octetIdx] >> uint(bitIdx)) & 1
 
-		octet := ip6[octetIdx]
-		var nibble byte
-		if nibbleIdx == 0 {
-			nibble = (octet >> 4) & 0x0F
-		} else {
-			nibble = octet & 0x0F
+		if node.Children[bit] == nil {
+			node.Children[bit] = &IP6TrieNode{}
 		}
-
-		// Convert nibble to binary string key
-		keyStr := ""
-		for j := 3; j >= 0; j-- {
-			if (nibble>>uint(j))&1 == 1 {
-				keyStr += "1"
-			} else {
-				keyStr += "0"
-			}
-		}
-
-		if node.Children == nil {
-			node.Children = make(map[string]*IP6TrieNode)
-		}
-
-		if node.Children[keyStr] == nil {
-			node.Children[keyStr] = &IP6TrieNode{
-				Children: make(map[string]*IP6TrieNode),
-			}
-		}
-		node = node.Children[keyStr]
+		node = node.Children[bit]
 	}
 
 	node.Value = value
 	node.TTL = ttl
 	node.Excluded = excluded
+	node.IsEntry = true
 }

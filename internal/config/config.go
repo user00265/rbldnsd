@@ -98,8 +98,8 @@ func LoadConfig(path string) (*Config, error) {
 		},
 	}
 
-	if err := yaml.Unmarshal(data, cfg); err != nil {
-		return nil, fmt.Errorf("failed to parse config: %w", err)
+	if unmarshalErr := yaml.Unmarshal(data, cfg); unmarshalErr != nil {
+		return nil, fmt.Errorf("failed to parse config: %w", unmarshalErr)
 	}
 
 	return cfg, nil
