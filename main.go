@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -13,18 +14,19 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/user00265/rbldnsd/config"
-	"github.com/user00265/rbldnsd/server"
+	"github.com/user00265/rbldnsd/internal/config"
+	"github.com/user00265/rbldnsd/internal/server"
 )
 
-// multiLevelHandler routes ERROR logs to stderr, everything else to stdout
+var errNoConfig = errors.New("no configuration file or zone specifications provided")
+
+// multiLevelHandler routes ERROR logs to stderr and lower levels to stdout.
 type multiLevelHandler struct {
 	infoHandler  slog.Handler
 	errorHandler slog.Handler
 }
 
 func (h *multiLevelHandler) Enabled(ctx context.Context, level slog.Level) bool {
-	// Check if either handler would accept this level
 	return h.infoHandler.Enabled(ctx, level) || h.errorHandler.Enabled(ctx, level)
 }
 
@@ -55,27 +57,115 @@ var (
 	Branch  = ""
 )
 
-// getVersionString returns the formatted version string
-func getVersionString() string {
-	if Version != "" {
-		// Tagged release: v1.2.3+a1b2c3d4
-		versionStr := "v" + Version
+func versionString() string {
+	switch {
+	case Version != "":
 		if GitHash != "" {
-			versionStr += "+" + GitHash
+			return "v" + Version + "+" + GitHash
 		}
-		return versionStr
-	} else if Branch == "master" && GitHash != "" {
-		// Master branch build: next (a1b2c3d4)
+		return "v" + Version
+	case Branch == "master" && GitHash != "":
 		return "next (" + GitHash + ")"
-	} else if GitHash != "" {
-		// Development build: a1b2c3d4
+	case GitHash != "":
 		return GitHash
+	default:
+		return "dev"
 	}
-	return "dev"
+}
+
+func parseZoneSpecs(raw string) ([]config.ZoneConfig, error) {
+	specs := strings.Fields(raw)
+	if len(specs) == 0 {
+		return nil, fmt.Errorf("invalid zone specification %q: expected zone:type:file[,file...]", raw)
+	}
+
+	zones := make([]config.ZoneConfig, 0, len(specs))
+	for _, spec := range specs {
+		parts := strings.SplitN(spec, ":", 3)
+		if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+			return nil, fmt.Errorf("invalid zone specification %q: expected zone:type:file[,file...]", spec)
+		}
+
+		files := strings.Split(parts[2], ",")
+		for _, f := range files {
+			if f == "" {
+				return nil, fmt.Errorf("invalid zone specification %q: empty file entry", spec)
+			}
+		}
+
+		zones = append(zones, config.ZoneConfig{
+			Name:  parts[0],
+			Type:  parts[1],
+			Files: files,
+		})
+	}
+
+	return zones, nil
+}
+
+func resolveConfig(configFlag, bindFlag, zonesFlag string) (*config.Config, string, error) {
+	cfgPath := configFlag
+	if cfgPath == "" && zonesFlag == "" {
+		cfgPath = os.Getenv("CONFIG_PATH")
+	}
+
+	var cfg *config.Config
+	if cfgPath != "" {
+		loaded, err := config.LoadConfig(cfgPath)
+		if err != nil {
+			return nil, "", err
+		}
+		cfg = loaded
+	} else {
+		if zonesFlag == "" {
+			return nil, "", errNoConfig
+		}
+
+		zones, err := parseZoneSpecs(zonesFlag)
+		if err != nil {
+			return nil, "", err
+		}
+
+		bindAddr := "0.0.0.0:53"
+		if bindFlag != "" {
+			bindAddr = bindFlag
+		}
+
+		cfg = &config.Config{
+			Server: config.ServerConfig{
+				Bind:    bindAddr,
+				Timeout: 5,
+			},
+			Zones: zones,
+			Logging: config.LoggingConfig{
+				Level: "info",
+			},
+		}
+	}
+
+	if envLevel := os.Getenv("LOG_LEVEL"); envLevel != "" {
+		cfg.Logging.Level = envLevel
+	} else if cfg.Logging.Level == "" {
+		cfg.Logging.Level = "info"
+	}
+
+	return cfg, cfgPath, nil
+}
+
+func parseLogLevel(level string) slog.Level {
+	switch strings.ToLower(level) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
 }
 
 func main() {
-	// Configure initial logging with INFO level (will be reconfigured after config load)
 	handler := &multiLevelHandler{
 		infoHandler:  slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}),
 		errorHandler: slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}),
@@ -88,100 +178,48 @@ func main() {
 		configFile = flag.String("c", "", "config file (YAML)")
 		version    = flag.Bool("v", false, "show version")
 	)
-	flag.Bool("n", false, "run in foreground (no fork)")
+	flag.Bool("n", false, "run in foreground (default, kept for compatibility)")
 	flag.Parse()
 
 	if *version {
-		fmt.Println("rbldnsd " + getVersionString())
+		fmt.Println("rbldnsd " + versionString())
 		fmt.Println("GitHub: https://github.com/user00265/rbldnsd")
 		os.Exit(0)
 	}
 
-	slog.Info("rbldnsd starting", "version", getVersionString())
+	slog.Info("rbldnsd starting", "version", versionString())
 
-	var cfg *config.Config
-	var err error
-
-	// Load config from file if provided
-	if *configFile != "" {
-		cfg, err = config.LoadConfig(*configFile)
-		if err != nil {
-			slog.Error("failed to load config", "error", err)
-			os.Exit(1)
-		}
-	} else {
-		// Build config from CLI flags
-		cfg = &config.Config{
-			Server: config.ServerConfig{
-				Bind:    "0.0.0.0:53",
-				Timeout: 5,
-			},
-			Logging: config.LoggingConfig{
-				Level: "info",
-			},
-		}
-
-		if *bind != "" {
-			cfg.Server.Bind = *bind
-		}
-
-		if *zones == "" && len(cfg.Zones) == 0 {
-			fmt.Fprintf(os.Stderr, "usage: rbldnsd [options]\\n")
-			fmt.Fprintf(os.Stderr, "  -b address:port  bind address and port (default: 0.0.0.0:53)\\n")
-			fmt.Fprintf(os.Stderr, "  -z specs         zone specifications (zone:type:file,...)\\n")
-			fmt.Fprintf(os.Stderr, "  -c config.yaml   config file (YAML)\\n")
-			fmt.Fprintf(os.Stderr, "  -n               run in foreground\\n")
-			fmt.Fprintf(os.Stderr, "  -v               show version\\n")
-			os.Exit(1)
-		}
-
-		if *zones != "" {
-			// Parse CLI zones into config
-			zoneSpecs := strings.Split(*zones, " ")
-			for _, spec := range zoneSpecs {
-				parts := strings.SplitN(spec, ":", 3)
-				if len(parts) == 3 {
-					cfg.Zones = append(cfg.Zones, config.ZoneConfig{
-						Name:  parts[0],
-						Type:  parts[1],
-						Files: strings.Split(parts[2], ","),
-					})
-				}
-			}
-		}
-	}
-
-	// Reconfigure logging based on config
-	logLevel := slog.LevelInfo
-	switch strings.ToLower(cfg.Logging.Level) {
-	case "debug":
-		logLevel = slog.LevelDebug
-	case "info":
-		logLevel = slog.LevelInfo
-	case "warn", "warning":
-		logLevel = slog.LevelWarn
-	case "error":
-		logLevel = slog.LevelError
-	}
-
-	// For error handler: use ERROR level normally, but if debug is enabled, allow debug on stderr too
-	errorLevel := slog.LevelError
-	if logLevel == slog.LevelDebug {
-		errorLevel = slog.LevelDebug
-	}
-	handler = &multiLevelHandler{
-		infoHandler:  slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}),
-		errorHandler: slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: errorLevel}),
-	}
-	slog.SetDefault(slog.New(handler))
-
-	srv, err := server.New(cfg, *configFile)
+	cfg, cfgPath, err := resolveConfig(*configFile, *bind, *zones)
 	if err != nil {
-		slog.Error("failed to create server", "error", err)
+		if errors.Is(err, errNoConfig) {
+			fmt.Fprintln(os.Stderr, "usage: rbldnsd [options]")
+			fmt.Fprintln(os.Stderr, "  -b address:port  bind address and port (default: 0.0.0.0:53)")
+			fmt.Fprintln(os.Stderr, "  -z specs         zone specifications (zone:type:file,...)")
+			fmt.Fprintln(os.Stderr, "  -c config.yaml   config file (YAML)")
+			fmt.Fprintln(os.Stderr, "  -n               run in foreground (default, kept for compatibility)")
+			fmt.Fprintln(os.Stderr, "  -v               show version")
+			os.Exit(1)
+		}
+		slog.Error("failed to load config", "error", err)
 		os.Exit(1)
 	}
 
-	// Handle graceful shutdown
+	logLevel := parseLogLevel(cfg.Logging.Level)
+	handler = &multiLevelHandler{
+		infoHandler:  slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}),
+		errorHandler: slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}),
+	}
+	slog.SetDefault(slog.New(handler))
+
+	srv := &server.Server{
+		Config:     cfg,
+		ConfigPath: cfgPath,
+	}
+	if initErr := srv.Init(context.Background()); initErr != nil {
+		slog.Error("failed to initialize server", "error", initErr)
+		os.Exit(1)
+	}
+
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 
@@ -190,17 +228,20 @@ func main() {
 			switch sig {
 			case syscall.SIGHUP:
 				slog.Info("received SIGHUP, reloading zones")
-				if err := srv.Reload(); err != nil {
-					slog.Error("failed to reload zones", "error", err)
+				if reloadErr := srv.Reload(); reloadErr != nil {
+					slog.Error("failed to reload zones", "error", reloadErr)
 				}
 			case syscall.SIGINT, syscall.SIGTERM:
 				srv.Shutdown()
-				os.Exit(0) // Exit after graceful shutdown completes
+				return
 			}
 		}
 	}()
-	if err := srv.ListenAndServe(); err != nil {
-		slog.Error("server error", "error", err)
+
+	serveErr := srv.ListenAndServe()
+	signal.Stop(sigChan)
+	if serveErr != nil {
+		slog.Error("server error", "error", serveErr)
 		os.Exit(1)
 	}
 }

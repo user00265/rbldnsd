@@ -24,7 +24,7 @@ zones:
 metrics:
   prometheus_endpoint: "0.0.0.0:9090"
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("failed to write config: %v", err)
 	}
 
@@ -57,7 +57,7 @@ func TestLoadInvalidYAML(t *testing.T) {
   bind: "unclosed string
 zones: [this is bad
 `
-	if err := os.WriteFile(configPath, []byte(badYAML), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(badYAML), 0o644); err != nil {
 		t.Fatalf("failed to write config: %v", err)
 	}
 
@@ -87,7 +87,7 @@ func TestDefaultConfigValues(t *testing.T) {
 	minimal := `server:
   bind: "0.0.0.0:53"
 `
-	if err := os.WriteFile(configPath, []byte(minimal), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(minimal), 0o644); err != nil {
 		t.Fatalf("failed to write config: %v", err)
 	}
 
@@ -136,7 +136,7 @@ zones:
     files:
       - /data/wl.txt
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("failed to write config: %v", err)
 	}
 
@@ -172,7 +172,7 @@ zones:
       deny:
         - 203.0.113.0/24
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("failed to write config: %v", err)
 	}
 
@@ -208,7 +208,7 @@ zones:
       - /data/blocklist.txt
     acl: /etc/rbldnsd/acl.txt
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("failed to write config: %v", err)
 	}
 
@@ -250,7 +250,7 @@ zones:
       expire: 86400
       minimum: 3600
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("failed to write config: %v", err)
 	}
 
@@ -283,7 +283,7 @@ metrics:
   prometheus_endpoint: "0.0.0.0:9090"
   otel_endpoint: "http://localhost:4318"
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("failed to write config: %v", err)
 	}
 
@@ -309,7 +309,7 @@ func TestLoadConfigAutoReloadSettings(t *testing.T) {
   auto_reload: true
   reload_debounce: 5
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("failed to write config: %v", err)
 	}
 
@@ -345,7 +345,7 @@ zones:
       - /data/bl2.txt
       - /data/bl3.txt
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("failed to write config: %v", err)
 	}
 
@@ -372,7 +372,7 @@ func TestLoadConfigEmptyZones(t *testing.T) {
 
 zones: []
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("failed to write config: %v", err)
 	}
 
@@ -388,8 +388,8 @@ zones: []
 	t.Log("Config with empty zones list loaded successfully")
 }
 
-// TestConfigManagerInitialization tests ConfigManager creation
-func TestConfigManagerInitialization(t *testing.T) {
+// TestManagerInitialization tests Manager creation, Start, Current, and Stop
+func TestManagerInitialization(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	configPath := filepath.Join(tmpDir, "config.yaml")
@@ -402,23 +402,167 @@ zones:
     files:
       - /data/blocklist.txt
 `
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
 		t.Fatalf("failed to write config: %v", err)
 	}
 
-	cm, err := NewConfigManager(configPath, nil)
-	if err != nil {
-		t.Fatalf("failed to create config manager: %v", err)
+	m := &Manager{Path: configPath}
+	if err := m.Start(); err != nil {
+		t.Fatalf("failed to start config manager: %v", err)
 	}
+	defer m.Stop()
 
-	// Verify initial config is loaded
-	if cm.Get() == nil {
+	if m.Current() == nil {
 		t.Fatal("config manager should load initial config")
 	}
 
-	if cm.Get().Server.Bind != "0.0.0.0:53" {
-		t.Errorf("expected bind 0.0.0.0:53, got %s", cm.Get().Server.Bind)
+	if m.Current().Server.Bind != "0.0.0.0:53" {
+		t.Errorf("expected bind 0.0.0.0:53, got %s", m.Current().Server.Bind)
+	}
+}
+
+// TestManagerStartStopIdempotent tests that Start and multiple Stop calls complete without deadlocking
+func TestManagerStartStopIdempotent(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte("server:\n  bind: \"127.0.0.1:5300\"\n"), 0o644); err != nil {
+		t.Fatalf("failed to write config: %v", err)
 	}
 
-	t.Log("ConfigManager initialized successfully")
+	m := &Manager{Path: configPath}
+	if err := m.Start(); err != nil {
+		t.Fatalf("failed to start manager: %v", err)
+	}
+
+	m.Stop()
+	m.Stop()
+}
+
+// TestDetectChangesServerChanged verifies ServerChanged detection for bind and timeout updates
+func TestDetectChangesServerChanged(t *testing.T) {
+	m := &Manager{}
+	base := &Config{
+		Server: ServerConfig{
+			Bind:    "127.0.0.1:5300",
+			Timeout: 5,
+		},
+	}
+
+	t.Run("unchanged", func(t *testing.T) {
+		next := &Config{
+			Server: ServerConfig{
+				Bind:    "127.0.0.1:5300",
+				Timeout: 5,
+			},
+		}
+		changes := m.detectChanges(base, next)
+		if changes.ServerChanged {
+			t.Error("expected ServerChanged to be false when bind and timeout are unchanged")
+		}
+	})
+
+	t.Run("bind changed", func(t *testing.T) {
+		next := &Config{
+			Server: ServerConfig{
+				Bind:    "127.0.0.1:5301",
+				Timeout: 5,
+			},
+		}
+		changes := m.detectChanges(base, next)
+		if !changes.ServerChanged {
+			t.Error("expected ServerChanged to be true when bind changes")
+		}
+	})
+
+	t.Run("timeout changed", func(t *testing.T) {
+		next := &Config{
+			Server: ServerConfig{
+				Bind:    "127.0.0.1:5300",
+				Timeout: 10,
+			},
+		}
+		changes := m.detectChanges(base, next)
+		if !changes.ServerChanged {
+			t.Error("expected ServerChanged to be true when timeout changes")
+		}
+	})
+}
+
+// TestDetectChangesACLRule verifies inline ACLRule allow/deny changes are detected as zone updates
+func TestDetectChangesACLRule(t *testing.T) {
+	m := &Manager{}
+	base := &Config{
+		Zones: []ZoneConfig{
+			{
+				Name:  "bl.example.com",
+				Type:  "ip4trie",
+				Files: []string{"/data/bl.txt"},
+				ACLRule: ACLRuleSet{
+					Allow: []string{"10.0.0.0/8"},
+					Deny:  []string{"203.0.113.0/24"},
+				},
+			},
+		},
+	}
+
+	t.Run("allow changed", func(t *testing.T) {
+		next := &Config{
+			Zones: []ZoneConfig{
+				{
+					Name:  "bl.example.com",
+					Type:  "ip4trie",
+					Files: []string{"/data/bl.txt"},
+					ACLRule: ACLRuleSet{
+						Allow: []string{"10.0.0.0/8", "192.168.0.0/16"},
+						Deny:  []string{"203.0.113.0/24"},
+					},
+				},
+			},
+		}
+		changes := m.detectChanges(base, next)
+		if len(changes.Updated) != 1 || changes.Updated[0] != "bl.example.com" {
+			t.Errorf("expected bl.example.com in Updated, got %v", changes.Updated)
+		}
+	})
+
+	t.Run("deny changed", func(t *testing.T) {
+		next := &Config{
+			Zones: []ZoneConfig{
+				{
+					Name:  "bl.example.com",
+					Type:  "ip4trie",
+					Files: []string{"/data/bl.txt"},
+					ACLRule: ACLRuleSet{
+						Allow: []string{"10.0.0.0/8"},
+						Deny:  []string{"198.51.100.0/24"},
+					},
+				},
+			},
+		}
+		changes := m.detectChanges(base, next)
+		if len(changes.Updated) != 1 || changes.Updated[0] != "bl.example.com" {
+			t.Errorf("expected bl.example.com in Updated, got %v", changes.Updated)
+		}
+	})
+
+	t.Run("acl unchanged", func(t *testing.T) {
+		next := &Config{
+			Zones: []ZoneConfig{
+				{
+					Name:  "bl.example.com",
+					Type:  "ip4trie",
+					Files: []string{"/data/bl.txt"},
+					ACLRule: ACLRuleSet{
+						Allow: []string{"10.0.0.0/8"},
+						Deny:  []string{"203.0.113.0/24"},
+					},
+				},
+			},
+		}
+		changes := m.detectChanges(base, next)
+		if len(changes.Updated) != 0 {
+			t.Errorf("expected no updated zones, got %v", changes.Updated)
+		}
+	})
 }

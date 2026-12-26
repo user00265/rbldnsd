@@ -44,13 +44,19 @@ func loadDNSet(files []string, defaultTTL uint32) (Dataset, error) {
 		}
 	}
 
-	// Sort entries: plain before wildcards, longer before shorter
+	// Sort entries: plain before wildcards, longer before shorter, negated before positive
 	sort.Slice(ds.entries, func(i, j int) bool {
 		ei, ej := ds.entries[i], ds.entries[j]
 		if ei.Wildcard != ej.Wildcard {
 			return !ei.Wildcard // plain entries first
 		}
-		return len(ei.Name) > len(ej.Name) // longer first
+		if len(ei.Name) != len(ej.Name) {
+			return len(ei.Name) > len(ej.Name) // longer first
+		}
+		if ei.Name != ej.Name {
+			return ei.Name < ej.Name
+		}
+		return ei.Negated && !ej.Negated // negated before positive
 	})
 
 	return ds, nil
@@ -61,7 +67,7 @@ func parseDNSetFile(filename string, ds *DNSetDataset) error {
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	scanner := bufio.NewScanner(file)
 	lineNum := 0
@@ -74,9 +80,14 @@ func parseDNSetFile(filename string, ds *DNSetDataset) error {
 			continue
 		}
 
+		// Skip directives (e.g. $TTL, $SOA)
+		if strings.HasPrefix(line, "$") {
+			continue
+		}
+
 		// Handle default value line (:A:TXT format)
 		if strings.HasPrefix(line, ":") {
-			aRecord, txtTemplate, _ := parseATxt(line)
+			aRecord, txtTemplate := parseATxt(line)
 			if aRecord != "" {
 				ds.defVal = aRecord + "|" + txtTemplate
 			}
@@ -102,7 +113,7 @@ func parseDNSetFile(filename string, ds *DNSetDataset) error {
 		if net.ParseIP(name) != nil {
 			continue // It's a plain IP address
 		}
-		if _, _, err := net.ParseCIDR(name); err == nil {
+		if _, _, cidrErr := net.ParseCIDR(name); cidrErr == nil {
 			continue // It's a CIDR block
 		}
 		if strings.Contains(name, "/") {
@@ -123,11 +134,8 @@ func parseDNSetFile(filename string, ds *DNSetDataset) error {
 		ttl := ds.defTTL
 		if len(parts) > 1 && !negated {
 			// Parse A:TXT format for this entry
-			aRecord, txtTemplate, t := parseATxt(strings.Join(parts[1:], " "))
+			aRecord, txtTemplate := parseATxt(strings.Join(parts[1:], " "))
 			value = aRecord + "|" + txtTemplate
-			if t > 0 {
-				ttl = t
-			}
 		}
 
 		// If no value set (no default and no per-entry value), use 127.0.0.2
