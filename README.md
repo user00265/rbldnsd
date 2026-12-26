@@ -1,6 +1,7 @@
 # rbldnsd
 
-[![Build](https://github.com/user00265/rbldnsd/workflows/Build/badge.svg)](https://github.com/user00265/rbldnsd/actions)
+[![Build](https://github.com/user00265/rbldnsd/actions/workflows/build.yml/badge.svg)](https://github.com/user00265/rbldnsd/actions/workflows/build.yml)
+[![Test](https://github.com/user00265/rbldnsd/actions/workflows/test.yml/badge.svg)](https://github.com/user00265/rbldnsd/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Go 1.27+](https://img.shields.io/badge/go-1.27+-blue.svg)](https://golang.org/)
 
