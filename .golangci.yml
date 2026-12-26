@@ -1,0 +1,97 @@
+version: '2'
+
+run:
+  go: '1.27'
+  timeout: 10m
+  allow-serial-runners: true
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+formatters:
+  enable:
+    - gci
+    - gofumpt
+  settings:
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(github.com/user00265/rbldnsd)
+      custom-order: true
+    gofumpt:
+      module-path: github.com/user00265/rbldnsd
+
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - copyloopvar
+    - errcheck
+    - errorlint
+    - forbidigo
+    - gocritic
+    - govet
+    - ineffassign
+    - misspell
+    - nakedret
+    - nolintlint
+    - perfsprint
+    - revive
+    - sloglint
+    - staticcheck
+    - unconvert
+    - unparam
+    - unused
+
+  settings:
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: 'context\.Background'
+          pkg: '^context$'
+          msg: 'in tests, use t.Context() instead of context.Background()'
+        - pattern: 'context\.TODO'
+          pkg: '^context$'
+          msg: 'in tests, use t.Context() instead of context.TODO()'
+
+    gocritic:
+      disabled-checks:
+        - paramTypeCombine
+        - unnamedResult
+        - whyNoLint
+      enabled-tags:
+        - diagnostic
+        - style
+
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+      settings:
+        shadow:
+          strict: true
+
+    nakedret:
+      max-func-lines: 0
+
+    revive:
+      rules:
+        - name: package-comments
+          disabled: true
+        - name: redundant-import-alias
+
+    sloglint:
+      kv-only: true
+      static-msg: true
+
+  exclusions:
+    generated: strict
+    rules:
+      - path-except: '_test\.go$'
+        linters:
+          - forbidigo
+      - path: '_test\.go$'
+        linters:
+          - errcheck
