@@ -1,6 +1,19 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema-pro.json
 version: 2
+pro: true
 
 project_name: rbldnsd
+force_token: github
+
+metadata:
+  maintainers:
+    - 'Elisamuel Resto <sam@samresto.dev>'
+  license: 'MIT'
+  homepage: 'https://github.com/user00265/rbldnsd'
+  description: 'Authoritative UDP DNS server for IP and domain blocklists written in Go.'
+
+env:
+  - CGO_ENABLED=0
 
 before:
   hooks:
@@ -10,47 +23,97 @@ builds:
   - id: rbldnsd
     main: .
     binary: rbldnsd
-    env:
-      - CGO_ENABLED=0
-    goos:
-      - linux
-      - darwin
-    goarch:
-      - amd64
-      - arm64
     flags:
       - -trimpath
     ldflags:
       - >-
         -s -w
-        -X main.Version={{ if not .IsNightly }}{{ .Version }}{{ end }}
+        -X main.Version={{ if ne (envOrDefault "BUILD_NEXT" "") "true" }}{{ .Version }}{{ end }}
         -X main.GitHash={{ .ShortCommit }}
         -X main.Branch={{ .Branch }}
+    mod_timestamp: '{{ .CommitTimestamp }}'
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+
+  - id: rbldnsd-darwin
+    skip: '{{ eq (envOrDefault "BUILD_NEXT" "") "true" }}'
+    main: .
+    binary: rbldnsd
+    flags:
+      - -trimpath
+    ldflags:
+      - >-
+        -s -w
+        -X main.Version={{ if ne (envOrDefault "BUILD_NEXT" "") "true" }}{{ .Version }}{{ end }}
+        -X main.GitHash={{ .ShortCommit }}
+        -X main.Branch={{ .Branch }}
+    mod_timestamp: '{{ .CommitTimestamp }}'
+    goos:
+      - darwin
+    goarch:
+      - amd64
+      - arm64
 
 archives:
   - id: default
     formats:
       - tar.gz
-    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}'
+    files:
+      - LICENSE
+      - README.md
 
 checksum:
-  name_template: "checksums.txt"
+  name_template: checksums.txt
+
+dockers_v2:
+  - id: rbldnsd
+    ids:
+      - rbldnsd
+    dockerfile: Dockerfile.goreleaser
+    images:
+      - ghcr.io/user00265/rbldnsd
+    tags:
+      - '{{ if eq (envOrDefault "BUILD_NEXT" "") "true" }}next{{ end }}'
+      - '{{ if ne (envOrDefault "BUILD_NEXT" "") "true" }}v{{ .Version }}{{ end }}'
+      - '{{ if and (not .IsSnapshot) (ne (envOrDefault "BUILD_NEXT" "") "true") }}v{{ .Major }}.{{ .Minor }}{{ end }}'
+      - '{{ if and (not .IsSnapshot) (not .IsPrerelease) (ne (envOrDefault "BUILD_NEXT" "") "true") }}latest{{ end }}'
+    platforms:
+      - linux/amd64
+      - linux/arm64
+    labels:
+      'org.opencontainers.image.authors': 'Elisamuel Resto'
+      'org.opencontainers.image.url': '{{ .Metadata.Homepage }}'
+      'org.opencontainers.image.documentation': 'https://github.com/user00265/rbldnsd/blob/master/README.md'
+      'org.opencontainers.image.source': '{{ .Metadata.Homepage }}'
+      'org.opencontainers.image.version': '{{ if eq (envOrDefault "BUILD_NEXT" "") "true" }}next{{ else }}v{{ .Version }}{{ end }}'
+      'org.opencontainers.image.revision': '{{ .FullCommit }}'
+      'org.opencontainers.image.created': '{{ .Date }}'
+      'org.opencontainers.image.licenses': '{{ .Metadata.License }}'
+      'org.opencontainers.image.title': '{{ .ProjectName }}'
+      'org.opencontainers.image.description': '{{ .Metadata.Description }}'
 
 snapshot:
-  version_template: "{{ incpatch .Version }}-next"
+  version_template: '{{ incpatch .Version }}-next'
 
 nightly:
-  version_template: "{{ incpatch .Version }}-next"
-  publish_release: false
+  version_template: '{{ incpatch .Version }}-next'
 
 changelog:
-  sort: asc
+  disable: '{{ eq (envOrDefault "BUILD_NEXT" "") "true" }}'
   use: github
+  sort: asc
+  abbrev: 0
   filters:
     exclude:
-      - "^docs:"
-      - "^test:"
-      - "^chore\\(deps\\):"
+      - '^Merge pull request'
+      - '^Merge branch'
+      - '^docs(\(.+\))?:'
+      - '^test(\(.+\))?:'
+      - '^chore\(deps\):'
   groups:
     - title: Features
       regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
@@ -58,42 +121,23 @@ changelog:
     - title: Bug Fixes
       regexp: '^.*?fix(\([[:word:]]+\))??!?:.+$'
       order: 1
+    - title: Refactors
+      regexp: '^.*?refactor(\([[:word:]]+\))??!?:.+$'
+      order: 2
     - title: Other Changes
       order: 999
 
-dockers_v2:
-  - id: rbldnsd
-    ids:
-      - rbldnsd
-    dockerfile: Dockerfile.goreleaser
-    platforms:
-      - linux/amd64
-      - linux/arm64
-    images:
-      - "ghcr.io/user00265/rbldnsd"
-    tags:
-      - "{{ if .IsNightly }}next{{ end }}"
-      - "{{ if not .IsNightly }}v{{ .Version }}{{ end }}"
-      - "{{ if not .IsNightly }}v{{ .Major }}.{{ .Minor }}{{ end }}"
-      - "{{ if and (not .IsNightly) (not .IsPrerelease) }}latest{{ end }}"
-    labels:
-      "org.opencontainers.image.title": "{{ .ProjectName }}"
-      "org.opencontainers.image.description": "{{ if .IsNightly }}rbldnsd next development image{{ else }}Authoritative UDP DNS server for IP and domain blocklists{{ end }}"
-      "org.opencontainers.image.created": "{{ .Date }}"
-      "org.opencontainers.image.revision": "{{ .FullCommit }}"
-      "org.opencontainers.image.version": "{{ if .IsNightly }}next{{ else }}v{{ .Version }}{{ end }}"
-      "org.opencontainers.image.source": "{{ .GitURL }}"
-      "org.opencontainers.image.licenses": "MIT"
-    annotations:
-      "index,manifest:org.opencontainers.image.title": "{{ .ProjectName }}"
-      "index,manifest:org.opencontainers.image.description": "{{ if .IsNightly }}rbldnsd next development image{{ else }}Authoritative UDP DNS server for IP and domain blocklists{{ end }}"
-      "index,manifest:org.opencontainers.image.created": "{{ .Date }}"
-      "index,manifest:org.opencontainers.image.revision": "{{ .FullCommit }}"
-      "index,manifest:org.opencontainers.image.version": "{{ if .IsNightly }}next{{ else }}v{{ .Version }}{{ end }}"
-      "index,manifest:org.opencontainers.image.source": "{{ .GitURL }}"
-      "index,manifest:org.opencontainers.image.licenses": "MIT"
-
 release:
+  disable: '{{ if eq (envOrDefault "BUILD_NEXT" "") "true" }}true{{ end }}'
   github:
     owner: user00265
     name: rbldnsd
+  prerelease: auto
+  make_latest: true
+  name_template: '{{ .Tag }}'
+  footer: |
+    ### Container image
+
+    ```sh
+    docker pull ghcr.io/user00265/rbldnsd:{{ .Tag }}
+    ```
