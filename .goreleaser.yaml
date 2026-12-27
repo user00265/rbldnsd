@@ -80,7 +80,7 @@ dockers_v2:
       - '{{ if eq (envOrDefault "BUILD_NEXT" "") "true" }}next{{ end }}'
       - '{{ if ne (envOrDefault "BUILD_NEXT" "") "true" }}v{{ .Version }}{{ end }}'
       - '{{ if and (not .IsSnapshot) (ne (envOrDefault "BUILD_NEXT" "") "true") }}v{{ .Major }}.{{ .Minor }}{{ end }}'
-      - '{{ if and (not .IsSnapshot) (not .IsPrerelease) (ne (envOrDefault "BUILD_NEXT" "") "true") }}latest{{ end }}'
+      - '{{ if and (not .IsSnapshot) (not .Prerelease) (ne (envOrDefault "BUILD_NEXT" "") "true") }}latest{{ end }}'
     platforms:
       - linux/amd64
       - linux/arm64
