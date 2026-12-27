@@ -1,0 +1,10 @@
+FROM cgr.dev/chainguard/static:latest
+
+ARG TARGETPLATFORM
+COPY $TARGETPLATFORM/rbldnsd /usr/local/bin/rbldnsd
+
+VOLUME ["/data", "/config"]
+EXPOSE 53/udp
+ENV CONFIG_PATH=/config/rbldnsd.yaml
+
+ENTRYPOINT ["/usr/local/bin/rbldnsd"]

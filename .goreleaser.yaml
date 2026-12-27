@@ -1,0 +1,99 @@
+version: 2
+
+project_name: rbldnsd
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: rbldnsd
+    main: .
+    binary: rbldnsd
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - >-
+        -s -w
+        -X main.Version={{ if not .IsNightly }}{{ .Version }}{{ end }}
+        -X main.GitHash={{ .ShortCommit }}
+        -X main.Branch={{ .Branch }}
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: "checksums.txt"
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+nightly:
+  version_template: "{{ incpatch .Version }}-next"
+  publish_release: false
+
+changelog:
+  sort: asc
+  use: github
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore\\(deps\\):"
+  groups:
+    - title: Features
+      regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
+      order: 0
+    - title: Bug Fixes
+      regexp: '^.*?fix(\([[:word:]]+\))??!?:.+$'
+      order: 1
+    - title: Other Changes
+      order: 999
+
+dockers_v2:
+  - id: rbldnsd
+    ids:
+      - rbldnsd
+    dockerfile: Dockerfile.goreleaser
+    platforms:
+      - linux/amd64
+      - linux/arm64
+    images:
+      - "ghcr.io/user00265/rbldnsd"
+    tags:
+      - "{{ if .IsNightly }}next{{ end }}"
+      - "{{ if not .IsNightly }}v{{ .Version }}{{ end }}"
+      - "{{ if not .IsNightly }}v{{ .Major }}.{{ .Minor }}{{ end }}"
+      - "{{ if and (not .IsNightly) (not .IsPrerelease) }}latest{{ end }}"
+    labels:
+      "org.opencontainers.image.title": "{{ .ProjectName }}"
+      "org.opencontainers.image.description": "{{ if .IsNightly }}rbldnsd next development image{{ else }}Authoritative UDP DNS server for IP and domain blocklists{{ end }}"
+      "org.opencontainers.image.created": "{{ .Date }}"
+      "org.opencontainers.image.revision": "{{ .FullCommit }}"
+      "org.opencontainers.image.version": "{{ if .IsNightly }}next{{ else }}v{{ .Version }}{{ end }}"
+      "org.opencontainers.image.source": "{{ .GitURL }}"
+      "org.opencontainers.image.licenses": "MIT"
+    annotations:
+      "index,manifest:org.opencontainers.image.title": "{{ .ProjectName }}"
+      "index,manifest:org.opencontainers.image.description": "{{ if .IsNightly }}rbldnsd next development image{{ else }}Authoritative UDP DNS server for IP and domain blocklists{{ end }}"
+      "index,manifest:org.opencontainers.image.created": "{{ .Date }}"
+      "index,manifest:org.opencontainers.image.revision": "{{ .FullCommit }}"
+      "index,manifest:org.opencontainers.image.version": "{{ if .IsNightly }}next{{ else }}v{{ .Version }}{{ end }}"
+      "index,manifest:org.opencontainers.image.source": "{{ .GitURL }}"
+      "index,manifest:org.opencontainers.image.licenses": "MIT"
+
+release:
+  github:
+    owner: user00265
+    name: rbldnsd

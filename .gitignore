@@ -130,6 +130,7 @@ $RECYCLE.BIN/
 *.lnk
 
 # Project-specific
+dist/
 rbldnsd
 rbldnsd.exe
 *.out

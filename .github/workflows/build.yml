@@ -2,156 +2,115 @@ name: Build
 
 on:
   push:
-    branches: [ master ]
-    tags: [ 'v*' ]
+    branches:
+      - master
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
     paths:
       - '**.go'
       - 'go.mod'
       - 'go.sum'
-      - 'rbldnsd.yaml'
       - 'Dockerfile'
-      - '.golangci.yml'
-  pull_request:
-    branches: [ master ]
-    paths:
-      - '**.go'
-      - 'go.mod'
-      - 'go.sum'
-      - 'rbldnsd.yaml'
-      - 'Dockerfile'
-      - '.golangci.yml'
+      - 'Dockerfile.goreleaser'
+      - '.goreleaser.yaml'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 jobs:
-  build:
+  verify:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-    - name: Set up Go
-      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-      with:
-        go-version-file: go.mod
-        cache: true
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: true
 
-    - name: Run golangci-lint
-      uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
-      with:
-        version: latest
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
+        with:
+          version: latest
 
-    - name: Run tests
-      run: go test -v -race -cover ./... -timeout 60s
+      - name: Run tests
+        run: go test -v -race -cover ./... -timeout 60s
 
-    - name: Build
-      run: |
-        GIT_HASH=$(git rev-parse --short HEAD)
-        BRANCH=$(git rev-parse --abbrev-ref HEAD)
-        VERSION=""
-
-        # Extract version from git tag if it exists
-        if git describe --tags --exact-match 2>/dev/null; then
-          VERSION=$(git describe --tags --exact-match | sed 's/^v//')
-        fi
-
-        go build -v -trimpath \
-          -ldflags="-X main.GitHash=$GIT_HASH -X main.Branch=$BRANCH -X main.Version=$VERSION" \
-          ./...
-
-    - name: Build Docker image
-      run: docker build -t rbldnsd:build .
-
-  docker-dev:
-    needs: build
+  next:
+    needs: verify
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/master' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     permissions:
       contents: read
       packages: write
 
     steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
 
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: true
 
-    - name: Log in to GitHub Container Registry
-      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-      with:
-        registry: ghcr.io
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
-    - name: Build and push next image
-      run: |
-        GIT_HASH=$(git rev-parse --short HEAD)
-        docker buildx build \
-          --build-arg VERSION= \
-          --build-arg GIT_HASH=$GIT_HASH \
-          --build-arg BRANCH=master \
-          --push \
-          --tag ghcr.io/${{ github.repository }}:next \
-          --label "org.opencontainers.image.description=rbldnsd next version image" \
-          .
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-  docker:
-    needs: build
+      - name: Run GoReleaser (next)
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
+        with:
+          distribution: goreleaser-pro
+          version: "~> v2"
+          args: release --clean --nightly --skip=archive,checksum
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
+
+  release:
+    needs: verify
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
     permissions:
-      contents: read
+      contents: write
       packages: write
 
     steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
 
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: true
 
-    - name: Log in to Docker Hub
-      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-      with:
-        username: ${{ secrets.DOCKER_USERNAME }}
-        password: ${{ secrets.DOCKER_PASSWORD }}
-      if: github.event_name != 'pull_request'
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
-    - name: Log in to GitHub Container Registry
-      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-      with:
-        registry: ghcr.io
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-      if: github.event_name != 'pull_request'
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-    - name: Extract metadata
-      id: meta
-      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
-      with:
-        images: |
-          ghcr.io/${{ github.repository }}
-        tags: |
-          type=semver,pattern={{version}}
-          type=semver,pattern={{major}}.{{minor}}
-          type=raw,value=latest,enable={{is_default_branch}}
-
-    - name: Extract version info
-      id: version
-      run: |
-        VERSION=$(git describe --tags --exact-match | sed 's/^v//')
-        GIT_HASH=$(git rev-parse --short HEAD)
-        BRANCH=$(git rev-parse --abbrev-ref HEAD)
-        echo "version=$VERSION" >> $GITHUB_OUTPUT
-        echo "git_hash=$GIT_HASH" >> $GITHUB_OUTPUT
-        echo "branch=$BRANCH" >> $GITHUB_OUTPUT
-
-    - name: Build and push Docker image
-      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-      with:
-        context: .
-        push: true
-        tags: ${{ steps.meta.outputs.tags }}
-        labels: ${{ steps.meta.outputs.labels }}
-        build-args: |
-          VERSION=${{ steps.version.outputs.version }}
-          GIT_HASH=${{ steps.version.outputs.git_hash }}
-          BRANCH=${{ steps.version.outputs.branch }}
+      - name: Run GoReleaser (release)
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
+        with:
+          distribution: goreleaser-pro
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
